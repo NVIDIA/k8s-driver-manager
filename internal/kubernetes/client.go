@@ -170,17 +170,23 @@ func (c *Client) CordonNode(nodeName string) error {
 }
 
 // UncordonNode atomically marks a Node as schedulable and removes the initial
-// state recording. The recording is not enforced yet, so this preserves the
-// historical behavior of unconditionally uncordoning the Node.
+// state recording. A Node that was already Unschedulable when driver-manager
+// cordoned it is left Unschedulable, so the prior cordon is preserved. A Node
+// without a recording was not cordoned by driver-manager and is left unchanged.
 func (c *Client) UncordonNode(nodeName string) error {
 	node, err := c.clientset.CoreV1().Nodes().Get(c.ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to get node %s: %w", nodeName, err)
 	}
 
-	_, recorded := node.Annotations[nodeInitialUnschedulableAnnotationKey]
-	if !node.Spec.Unschedulable && !recorded {
+	initialState, recorded := node.Annotations[nodeInitialUnschedulableAnnotationKey]
+	if !recorded {
 		return nil
+	}
+
+	if node.Spec.Unschedulable && initialState == "true" {
+		c.log.Infof("Node %s was already cordoned before driver-manager cordoned it, leaving it cordoned", nodeName)
+		return c.patchNodeSchedulingState(node, true, nil)
 	}
 
 	c.log.Infof("Uncordoning node %s", nodeName)
