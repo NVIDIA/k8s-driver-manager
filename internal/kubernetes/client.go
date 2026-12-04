@@ -106,20 +106,26 @@ func (c *Client) GetNodeLabelValue(nodeName, label string) (string, error) {
 	return node.Labels[label], nil
 }
 
-// UpdateNodeLabels updates the labels on a Node given a Node name and a string map of label key-value pairs
-// This method uses a strategic merge patch to avoid conflicts with concurrent updates
+// UpdateNodeLabels updates the specified labels on a Node using a strategic merge patch.
 func (c *Client) UpdateNodeLabels(nodeName string, nodeLabels map[string]string) error {
-	patch := map[string]any{
-		"metadata": map[string]any{
-			"labels": nodeLabels,
-		},
-	}
+	return c.updateNodeLabels(nodeName, nodeLabels, nil)
+}
 
-	patchBytes, err := json.Marshal(patch)
-	if err != nil {
-		return fmt.Errorf("failed to marshal patch: %w", err)
-	}
+// LabelUpdate pairs the expected current value with the value to write.
+type LabelUpdate struct {
+	ExpectedValue string
+	Value         string
+}
 
+// UpdateNodeLabelsIfMatch updates only labels whose current values match the expected values.
+func (c *Client) UpdateNodeLabelsIfMatch(nodeName string, labelUpdates map[string]LabelUpdate) error {
+	if len(labelUpdates) == 0 {
+		return nil
+	}
+	return c.updateNodeLabels(nodeName, nil, labelUpdates)
+}
+
+func (c *Client) updateNodeLabels(nodeName string, nodeLabels map[string]string, labelUpdates map[string]LabelUpdate) error {
 	backoff := wait.Backoff{
 		Duration: time.Second,
 		Factor:   2.0,
@@ -130,7 +136,36 @@ func (c *Client) UpdateNodeLabels(nodeName string, nodeLabels map[string]string)
 	return retry.OnError(backoff, func(err error) bool {
 		return true
 	}, func() error {
-		_, err := c.clientset.CoreV1().Nodes().Patch(c.ctx, nodeName, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
+		metadata := map[string]any{"labels": nodeLabels}
+		if labelUpdates != nil {
+			node, err := c.clientset.CoreV1().Nodes().Get(c.ctx, nodeName, metav1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("failed to get node %s: %w", nodeName, err)
+			}
+			updates := make(map[string]string)
+			for label, update := range labelUpdates {
+				current, present := node.Labels[label]
+				if !present || current != update.ExpectedValue {
+					c.log.Infof("Skipping update of label %q on node %s: expected %q, found %q (present=%t)", label, nodeName, update.ExpectedValue, current, present)
+					continue
+				}
+				if current != update.Value {
+					updates[label] = update.Value
+				}
+			}
+			if len(updates) == 0 {
+				return nil
+			}
+			metadata["labels"] = updates
+			// Require the version we checked so a concurrent change triggers a fresh read.
+			metadata["resourceVersion"] = node.ResourceVersion
+		}
+
+		patchBytes, err := json.Marshal(map[string]any{"metadata": metadata})
+		if err != nil {
+			return fmt.Errorf("failed to marshal patch: %w", err)
+		}
+		_, err = c.clientset.CoreV1().Nodes().Patch(c.ctx, nodeName, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
 		if err != nil {
 			c.log.Warnf("Failed to update labels on node %s, retrying: %v", nodeName, err)
 		}

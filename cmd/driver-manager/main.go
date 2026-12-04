@@ -1159,39 +1159,47 @@ func (dm *DriverManager) waitForMofedDriver() error {
 func (dm *DriverManager) rescheduleGPUOperatorComponents() error {
 	dm.log.Info("Rescheduling all GPU clients on the current node by enabling their component-specific nodeSelector labels")
 
-	// Prepare labels for update
+	// Use the values read before the upgrade to identify the pauses we can undo.
 	operandLabels := map[string]string{
-		nvidiaOperatorValidatorDeployLabel:   dm.maybeSetTrue(dm.components.validatorDeployed),
-		nvidiaContainerToolkitDeployLabel:    dm.maybeSetTrue(dm.components.toolkitDeployed),
-		nvidiaDevicePluginDeployLabel:        dm.maybeSetTrue(dm.components.pluginDeployed),
-		nvidiaGFDDeployLabel:                 dm.maybeSetTrue(dm.components.gfdDeployed),
-		nvidiaDCGMExporterDeployLabel:        dm.maybeSetTrue(dm.components.dcgmExporterDeployed),
-		nvidiaDCGMDeployLabel:                dm.maybeSetTrue(dm.components.dcgmDeployed),
-		nvidiaNVSMDeployLabel:                dm.maybeSetTrue(dm.components.nvsmDeployed),
-		nvidiaSandboxValidatorDeployLabel:    dm.maybeSetTrue(dm.components.sandboxValidatorDeployed),
-		nvidiaSandboxDevicePluginDeployLabel: dm.maybeSetTrue(dm.components.sandboxPluginDeployed),
-		nvidiaVGPUDeviceManagerDeployLabel:   dm.maybeSetTrue(dm.components.vgpuDeviceManagerDeployed),
-		nvidiaDRADriverDeployLabel:           dm.maybeSetTrue(dm.components.draDriverDeployed),
-		nvidiaDRAValidatorDeployLabel:        dm.maybeSetTrue(dm.components.draValidatorDeployed),
-		nvidiaDRADCGMDeployLabel:             dm.maybeSetTrue(dm.components.draDCGMDeployed),
-		nvidiaDRADCGMExporterDeployLabel:     dm.maybeSetTrue(dm.components.draDCGMExporterDeployed),
+		nvidiaOperatorValidatorDeployLabel:   dm.components.validatorDeployed,
+		nvidiaContainerToolkitDeployLabel:    dm.components.toolkitDeployed,
+		nvidiaDevicePluginDeployLabel:        dm.components.pluginDeployed,
+		nvidiaGFDDeployLabel:                 dm.components.gfdDeployed,
+		nvidiaDCGMExporterDeployLabel:        dm.components.dcgmExporterDeployed,
+		nvidiaDCGMDeployLabel:                dm.components.dcgmDeployed,
+		nvidiaNVSMDeployLabel:                dm.components.nvsmDeployed,
+		nvidiaSandboxValidatorDeployLabel:    dm.components.sandboxValidatorDeployed,
+		nvidiaSandboxDevicePluginDeployLabel: dm.components.sandboxPluginDeployed,
+		nvidiaVGPUDeviceManagerDeployLabel:   dm.components.vgpuDeviceManagerDeployed,
+		nvidiaDRADriverDeployLabel:           dm.components.draDriverDeployed,
+		nvidiaDRAValidatorDeployLabel:        dm.components.draValidatorDeployed,
+		nvidiaDRADCGMDeployLabel:             dm.components.draDCGMDeployed,
+		nvidiaDRADCGMExporterDeployLabel:     dm.components.draDCGMExporterDeployed,
 	}
 
 	if dm.components.migManagerDeployed != "" {
-		operandLabels[nvidiaMIGManagerDeployLabel] = dm.maybeSetTrue(dm.components.migManagerDeployed)
+		operandLabels[nvidiaMIGManagerDeployLabel] = dm.components.migManagerDeployed
 	}
 
 	// Handle custom operand node selector label
 	if dm.components.customOperandNodeLabelValue != "" {
-		operandLabels[dm.config.nodeLabelForGPUPodEviction] = dm.maybeSetTrue(dm.components.customOperandNodeLabelValue)
+		operandLabels[dm.config.nodeLabelForGPUPodEviction] = dm.components.customOperandNodeLabelValue
 	}
 
 	if dm.components.gpuClientsDeployed != "" {
-		operandLabels[nvidiaGPUClientDeployLabel] = dm.maybeSetTrue(dm.components.gpuClientsDeployed)
+		operandLabels[nvidiaGPUClientDeployLabel] = dm.components.gpuClientsDeployed
 	}
 
-	// Update the node
-	return dm.kubeClient.UpdateNodeLabels(dm.config.nodeName, operandLabels)
+	labelUpdates := make(map[string]kube.LabelUpdate, len(operandLabels))
+	for label, saved := range operandLabels {
+		paused := dm.maybeSetPaused(saved)
+		restored := dm.maybeSetTrue(saved)
+		if paused == restored {
+			continue
+		}
+		labelUpdates[label] = kube.LabelUpdate{ExpectedValue: paused, Value: restored}
+	}
+	return dm.kubeClient.UpdateNodeLabelsIfMatch(dm.config.nodeName, labelUpdates)
 }
 
 func (dm *DriverManager) maybeSetTrue(currentValue string) string {
