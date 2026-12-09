@@ -506,6 +506,15 @@ func TestIsPodWaitingForGPUClaimUnprepare(t *testing.T) {
 			expected:    true,
 		},
 		{
+			description: "terminating pod with a DRA-backed extended resource",
+			mutate: func(pod *corev1.Pod) {
+				pod.Spec.ResourceClaims = nil
+				pod.Status.ExtendedResourceClaimStatus = &corev1.PodExtendedResourceClaimStatus{ResourceClaimName: testClaimName}
+			},
+			claimDriver: nvidiaDRADriverName,
+			expected:    true,
+		},
+		{
 			description: "containers have not started",
 			mutate: func(pod *corev1.Pod) {
 				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
@@ -702,24 +711,30 @@ func TestGetGPUResourceClaimHoldersIgnoring(t *testing.T) {
 	completed := newStoppedClaimHolder("completed", "completed-claim")
 	completed.Status.Phase = corev1.PodSucceeded
 
+	extendedHolder := newStoppedClaimHolder("extended-holder", "extended-claim")
+	extendedHolder.Spec.ResourceClaims = nil
+	extendedHolder.Status.ExtendedResourceClaimStatus = &corev1.PodExtendedResourceClaimStatus{ResourceClaimName: "extended-claim"}
+
 	client := newTestClientWithObjects(
 		newTestClaim("ignored-claim", nvidiaDRADriverName),
 		newTestClaim("holder-claim", nvidiaDRADriverName),
 		newTestClaim("completed-claim", nvidiaDRADriverName),
+		newTestClaim("extended-claim", nvidiaDRADriverName),
 		newStoppedClaimHolder("ignored", "ignored-claim"),
 		newStoppedClaimHolder("holder", "holder-claim"),
 		completed,
+		extendedHolder,
 	)
 
 	holders, err := client.GetGPUResourceClaimHolders(testNodeName, func(pod corev1.Pod) bool {
 		return pod.UID == "ignored-uid"
 	})
 	require.NoError(t, err)
-	require.Equal(t, []string{testNamespace + "/holder"}, holders)
+	require.ElementsMatch(t, []string{testNamespace + "/holder", testNamespace + "/extended-holder"}, holders)
 
 	holders, err = client.GetGPUResourceClaimHolders(testNodeName, nil)
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{testNamespace + "/ignored", testNamespace + "/holder"}, holders)
+	require.ElementsMatch(t, []string{testNamespace + "/ignored", testNamespace + "/holder", testNamespace + "/extended-holder"}, holders)
 }
 
 // newTestComputeDomainClaim returns a claim allocated by the NVIDIA ComputeDomain DRA
