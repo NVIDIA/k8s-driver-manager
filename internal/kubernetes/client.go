@@ -540,14 +540,19 @@ func (c *Client) podHasGPUResourceClaim(pod corev1.Pod) (bool, error) {
 }
 
 // podHasResourceClaim reports whether the pod holds a ResourceClaim for which match
-// returns true. It resolves the name of each claim the pod references and inspects
-// that claim.
+// returns true, including the claim backing DRA extended resources.
 func (c *Client) podHasResourceClaim(pod corev1.Pod, match func(*resourcev1.ResourceClaim) bool) (bool, error) {
+	var claimNames []string
 	for _, claimRef := range pod.Spec.ResourceClaims {
-		claimName := resolveResourceClaimName(pod, claimRef)
-		if claimName == "" {
-			continue
+		if claimName := resolveResourceClaimName(pod, claimRef); claimName != "" {
+			claimNames = append(claimNames, claimName)
 		}
+	}
+	if status := pod.Status.ExtendedResourceClaimStatus; status != nil && status.ResourceClaimName != "" {
+		claimNames = append(claimNames, status.ResourceClaimName)
+	}
+
+	for _, claimName := range claimNames {
 		claim, err := c.clientset.ResourceV1().ResourceClaims(pod.Namespace).Get(c.ctx, claimName, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
