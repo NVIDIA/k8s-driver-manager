@@ -76,6 +76,7 @@ const (
 	nvidiaDRADCGMExporterDeployLabel     = nvidiaDomainPrefix + "/" + "gpu.deploy.dcgm-exporter-dra"
 	nvidiaDRADCGMDeployLabel             = nvidiaDomainPrefix + "/" + "gpu.deploy.dcgm-dra"
 	nvidiaGPUConfigManagerDeployLabel    = nvidiaDomainPrefix + "/" + "gpu.deploy.gpu-config-manager"
+	nvidiaDRAGPUConfigManagerDeployLabel = nvidiaDomainPrefix + "/" + "gpu.deploy.gpu-config-manager-dra"
 )
 
 // Configuration holds all the configuration from environment variables
@@ -113,6 +114,7 @@ type componentState struct {
 	draDCGMDeployed             string
 	draDCGMExporterDeployed     string
 	gpuConfigManagerDeployed    string
+	draGPUConfigManagerDeployed string
 	customOperandNodeLabelValue string
 	gpuClientsDeployed          string
 	autoUpgradePolicyEnabled    string
@@ -615,6 +617,7 @@ func (dm *DriverManager) fetchCurrentLabels() error {
 		nvidiaDRADCGMDeployLabel,
 		nvidiaDRADCGMExporterDeployLabel,
 		nvidiaGPUConfigManagerDeployLabel,
+		nvidiaDRAGPUConfigManagerDeployLabel,
 	}
 
 	for _, label := range operandLabels {
@@ -677,6 +680,8 @@ func (dm *DriverManager) setComponentState(label, value string) {
 		dm.components.draDCGMExporterDeployed = value
 	case nvidiaGPUConfigManagerDeployLabel:
 		dm.components.gpuConfigManagerDeployed = value
+	case nvidiaDRAGPUConfigManagerDeployLabel:
+		dm.components.draGPUConfigManagerDeployed = value
 	}
 }
 
@@ -730,6 +735,11 @@ func (dm *DriverManager) evictAllGPUOperatorComponents() error {
 	if dm.components.gpuConfigManagerDeployed != "" {
 		operandLabels[nvidiaGPUConfigManagerDeployLabel] =
 			dm.maybeSetPaused(dm.components.gpuConfigManagerDeployed)
+	}
+
+	if dm.components.draGPUConfigManagerDeployed != "" {
+		operandLabels[nvidiaDRAGPUConfigManagerDeployLabel] =
+			dm.maybeSetPaused(dm.components.draGPUConfigManagerDeployed)
 	}
 
 	// Update the node
@@ -907,18 +917,18 @@ func (dm *DriverManager) waitForPodsToTerminate() error {
 	}
 
 	// A GPU configuration manager pod can hold a GPU device file open, so the driver
-	// unload must wait until its pods are deleted.
-	if dm.components.gpuConfigManagerDeployed != "" {
-		dm.log.Info("Waiting for gpu-config-manager to shutdown")
-		selectorMap := map[string]string{
-			"app.kubernetes.io/component": "nvidia-gpu-config-manager",
-		}
-		err := dm.kubeClient.WaitForPodTermination(selectorMap, namespace, nodeName,
-			defaultGracePeriod)
-		if err != nil {
-			dm.log.Errorf("Failed to wait for gpu-config-manager to shutdown: %v", err)
-			return err
-		}
+	// unload must wait until its pods are deleted. The operator may remove a deploy
+	// label before the pod stops, so wait even when neither label is set. Pods of
+	// both stacks carry the same component label.
+	dm.log.Info("Waiting for gpu-config-manager to shutdown")
+	selectorMap := map[string]string{
+		"app.kubernetes.io/component": "nvidia-gpu-config-manager",
+	}
+	err := dm.kubeClient.WaitForPodTermination(selectorMap, namespace, nodeName,
+		defaultGracePeriod)
+	if err != nil {
+		dm.log.Errorf("Failed to wait for gpu-config-manager to shutdown: %v", err)
+		return err
 	}
 
 	// Wait for any pods whose parent controller uses nvidia.com/gpu.deploy.client as a nodeSelector key.
@@ -1218,6 +1228,11 @@ func (dm *DriverManager) rescheduleGPUOperatorComponents() error {
 	if dm.components.gpuConfigManagerDeployed != "" {
 		operandLabels[nvidiaGPUConfigManagerDeployLabel] =
 			dm.maybeSetTrue(dm.components.gpuConfigManagerDeployed)
+	}
+
+	if dm.components.draGPUConfigManagerDeployed != "" {
+		operandLabels[nvidiaDRAGPUConfigManagerDeployLabel] =
+			dm.maybeSetTrue(dm.components.draGPUConfigManagerDeployed)
 	}
 
 	// Update the node
