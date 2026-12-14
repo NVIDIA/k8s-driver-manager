@@ -32,6 +32,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,6 +41,59 @@ import (
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
+
+func TestUpdateNodeLabelsIfMatchPreservesConcurrentChanges(t *testing.T) {
+	const (
+		draDriver    = "nvidia.com/gpu.deploy.dra-driver"
+		draValidator = "nvidia.com/gpu.deploy.dra-validator"
+		dcgmExporter = "nvidia.com/gpu.deploy.dcgm-exporter-dra"
+		toolkit      = "nvidia.com/gpu.deploy.container-toolkit"
+		paused       = "paused-for-driver-upgrade"
+	)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:            "gpu-node",
+		ResourceVersion: "1",
+		Labels: map[string]string{
+			draDriver:    paused,
+			draValidator: paused,
+			dcgmExporter: "false",
+		},
+	}}
+	clientset := fake.NewSimpleClientset(node)
+	client := &Client{ctx: t.Context(), clientset: clientset, log: logrus.New()}
+	patches := 0
+	clientset.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patches++
+		patch := action.(k8stesting.PatchAction)
+		var update corev1.Node
+		require.NoError(t, json.Unmarshal(patch.GetPatch(), &update))
+		if patches == 1 {
+			require.Equal(t, "1", update.ResourceVersion)
+			require.Equal(t, map[string]string{draDriver: "true", draValidator: "true"}, update.Labels)
+
+			// Simulate node labeling withdrawing the plugin after driver-manager's GET.
+			updated := node.DeepCopy()
+			delete(updated.Labels, draDriver)
+			updated.ResourceVersion = "2"
+			require.NoError(t, clientset.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), updated, ""))
+			return true, nil, apierrors.NewConflict(corev1.Resource("nodes"), node.Name, errors.New("node changed"))
+		}
+		require.Equal(t, "2", update.ResourceVersion)
+		require.Equal(t, map[string]string{draValidator: "true"}, update.Labels)
+		return false, nil, nil
+	})
+
+	labelUpdates := make(map[string]LabelUpdate)
+	for _, key := range []string{draDriver, draValidator, dcgmExporter, toolkit} {
+		labelUpdates[key] = LabelUpdate{ExpectedCurrentValue: paused, DesiredValue: "true"}
+	}
+	require.NoError(t, client.UpdateNodeLabelsIfMatch(node.Name, labelUpdates))
+	require.Equal(t, 2, patches)
+
+	current, err := clientset.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{draValidator: "true", dcgmExporter: "false"}, current.Labels)
+}
 
 // flakyNodeAPI is a minimal stand-in for the Kubernetes API server that serves a
 // single Node and fails the first getFailures reads and patchFailures writes
