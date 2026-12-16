@@ -107,6 +107,7 @@ type flakyNodeAPI struct {
 	requests      int
 	patches       int
 	unschedulable bool
+	annotations   map[string]string
 }
 
 func (f *flakyNodeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +156,7 @@ func (f *flakyNodeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	node := &corev1.Node{
 		TypeMeta:   metav1.TypeMeta{Kind: "Node", APIVersion: "v1"},
-		ObjectMeta: metav1.ObjectMeta{Name: f.nodeName},
+		ObjectMeta: metav1.ObjectMeta{Name: f.nodeName, Annotations: f.annotations},
 		Spec:       corev1.NodeSpec{Unschedulable: f.unschedulable},
 	}
 	if err := json.NewEncoder(w).Encode(node); err != nil {
@@ -213,7 +214,11 @@ func TestCordonNodeCordonsTheNode(t *testing.T) {
 }
 
 func TestUncordonNodeUncordonsTheNode(t *testing.T) {
-	api := &flakyNodeAPI{nodeName: "gpu-node", unschedulable: true}
+	api := &flakyNodeAPI{
+		nodeName:      "gpu-node",
+		unschedulable: true,
+		annotations:   map[string]string{nodeInitialUnschedulableAnnotationKey: "false"},
+	}
 	c := newHTTPTestClient(t, api)
 
 	require.NoError(t, c.UncordonNode("gpu-node"))
@@ -250,7 +255,12 @@ func TestUncordonNodeReturnsErrorWhenGetFails(t *testing.T) {
 }
 
 func TestUncordonNodeReturnsErrorWhenPatchFails(t *testing.T) {
-	api := &flakyNodeAPI{nodeName: "gpu-node", patchFailures: 1, unschedulable: true}
+	api := &flakyNodeAPI{
+		nodeName:      "gpu-node",
+		patchFailures: 1,
+		unschedulable: true,
+		annotations:   map[string]string{nodeInitialUnschedulableAnnotationKey: "false"},
+	}
 	c := newHTTPTestClient(t, api)
 
 	require.Error(t, c.UncordonNode("gpu-node"))
@@ -306,19 +316,21 @@ func getNodePatches(t *testing.T, clientset *fake.Clientset) []map[string]any {
 
 func TestCordonUncordonNode(t *testing.T) {
 	testCases := []struct {
-		name          string
-		unschedulable bool
-		annotations   map[string]string
-		cordon        bool
+		name              string
+		unschedulable     bool
+		annotations       map[string]string
+		cordon            bool
+		wantUnschedulable bool
 	}{
 		{
 			name:   "schedulable node is uncordoned",
 			cordon: true,
 		},
 		{
-			name:          "pre-existing cordon is uncordoned",
-			unschedulable: true,
-			cordon:        true,
+			name:              "pre-existing cordon is kept",
+			unschedulable:     true,
+			cordon:            true,
+			wantUnschedulable: true,
 		},
 		{
 			name:          "recording survives a restart until uncordon",
@@ -332,8 +344,13 @@ func TestCordonUncordonNode(t *testing.T) {
 			cordon:      true,
 		},
 		{
-			name:          "external cordon without recording is uncordoned",
-			unschedulable: true,
+			name:        "manual uncordon is kept and recording is cleared",
+			annotations: map[string]string{nodeInitialUnschedulableAnnotationKey: "true"},
+		},
+		{
+			name:              "external cordon without recording is kept",
+			unschedulable:     true,
+			wantUnschedulable: true,
 		},
 		{
 			name: "schedulable node without recording is unchanged",
@@ -350,7 +367,7 @@ func TestCordonUncordonNode(t *testing.T) {
 
 			require.NoError(t, client.UncordonNode(testNodeName))
 			node := getTestNode(t, clientset)
-			require.False(t, node.Spec.Unschedulable)
+			require.Equal(t, tc.wantUnschedulable, node.Spec.Unschedulable)
 			require.NotContains(t, node.Annotations, nodeInitialUnschedulableAnnotationKey)
 		})
 	}
@@ -463,7 +480,7 @@ func TestUncordonNodePatchFailurePreservesState(t *testing.T) {
 	require.Equal(t, "false", node.Annotations[nodeInitialUnschedulableAnnotationKey])
 }
 
-func TestRecordedStateIsNotEnforced(t *testing.T) {
+func TestRecordedStateIsEnforced(t *testing.T) {
 	t.Run("cordon retains existing recording", func(t *testing.T) {
 		client, clientset := newTestClient(newTestNode(
 			true,
@@ -477,8 +494,8 @@ func TestRecordedStateIsNotEnforced(t *testing.T) {
 		require.Empty(t, getNodePatches(t, clientset))
 	})
 
-	for _, recordedState := range []string{"false", "true", "invalid"} {
-		t.Run("uncordon ignores recording "+recordedState, func(t *testing.T) {
+	for recordedState, wantUnschedulable := range map[string]bool{"false": false, "true": true, "invalid": false} {
+		t.Run("uncordon enforces recording "+recordedState, func(t *testing.T) {
 			client, clientset := newTestClient(newTestNode(
 				true,
 				map[string]string{nodeInitialUnschedulableAnnotationKey: recordedState},
@@ -486,7 +503,7 @@ func TestRecordedStateIsNotEnforced(t *testing.T) {
 
 			require.NoError(t, client.UncordonNode(testNodeName))
 			node := getTestNode(t, clientset)
-			require.False(t, node.Spec.Unschedulable)
+			require.Equal(t, wantUnschedulable, node.Spec.Unschedulable)
 			require.NotContains(t, node.Annotations, nodeInitialUnschedulableAnnotationKey)
 		})
 	}
